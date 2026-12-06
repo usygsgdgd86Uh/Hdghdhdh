@@ -1,107 +1,163 @@
-name: Facebook Live Stream
+name: 🚀 FB Multi Stream PRO MAX
 
 on:
   workflow_dispatch:
     inputs:
-      source_type:
-        description: "نوع المصدر"
-        required: true
-        default: "file"
-        type: choice
-        options:
-          - file
-          - url
-      source:
-        description: "اسم ملف داخل media/ أو رابط فيديو مباشر"
-        required: true
-        default: "sample.mp4"
-        type: string
       duration_minutes:
-        description: "مدة البث بالدقائق (الحد الأقصى 330)"
+        description: "مدة البث بالدقائق (0 = حتى الحد الأقصى)"
         required: true
-        default: "60"
+        default: "0"
         type: string
-      resolution:
-        description: "الدقة"
+      watermark_text:
+        description: "نص العلامة المائية"
         required: true
-        default: "1280x720"
+        default: "CHAFIK GHADDAR TV"
+        type: string
+      fps:
+        description: "عدد الإطارات في الثانية"
+        required: true
+        default: "30"
         type: string
       video_bitrate:
         description: "بت الفيديو"
         required: true
         default: "2500k"
         type: string
+      audio_bitrate:
+        description: "بت الصوت"
+        required: true
+        default: "128k"
+        type: string
 
 concurrency:
-  group: facebook-live-stream
+  group: fb-multi-stream
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  stream:
+  multi-broadcast:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     env:
-      FB_RTMP_URL: ${{ secrets.FB_RTMP_URL }}
-      FB_STREAM_KEY: ${{ secrets.FB_STREAM_KEY }}
+      SOURCE_LINKS: ${{ secrets.SOURCE_LINKS }}
+      FB_STREAM_KEYS: ${{ secrets.FB_STREAM_KEYS }}
+      WATERMARK_TEXT: ${{ inputs.watermark_text }}
+      FPS: ${{ inputs.fps }}
+      VIDEO_BITRATE: ${{ inputs.video_bitrate }}
+      AUDIO_BITRATE: ${{ inputs.audio_bitrate }}
+      DURATION_MINUTES: ${{ inputs.duration_minutes }}
+      MAX_RESTARTS: "20"
+      RESTART_DELAY: "5"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install FFmpeg
+      - name: ⚡ Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           ffmpeg -version | head -n 1
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run unit tests
-        run: python -m pytest -q
-
-      - name: Validate inputs and secrets (values are never printed)
-        env:
-          INPUT_DURATION: ${{ inputs.duration_minutes }}
+      - name: 🔎 Validate secrets
         run: |
-          if [ -z "$FB_STREAM_KEY" ]; then
-            echo "::error::GitHub Secret FB_STREAM_KEY is missing"
+          if [ -z "${SOURCE_LINKS:-}" ] || [ -z "${FB_STREAM_KEYS:-}" ]; then
+            echo "::error::أضف SOURCE_LINKS و FB_STREAM_KEYS كأسرار Repository Secrets أولاً"
             exit 1
           fi
-          if ! [[ "$INPUT_DURATION" =~ ^[0-9]+$ ]] || [ "$INPUT_DURATION" -gt 330 ] || [ "$INPUT_DURATION" -lt 1 ]; then
-            echo "::error::duration_minutes must be a number between 1 and 330"
+          echo "✅ الأسرار موجودة (القيم مخفية)."
+
+      - name: 🚀 Start Multi Streaming
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+
+          IFS=',' read -ra SOURCES <<< "$SOURCE_LINKS"
+          IFS=',' read -ra KEYS    <<< "$FB_STREAM_KEYS"
+
+          if [ "${#SOURCES[@]}" -ne "${#KEYS[@]}" ]; then
+            echo "::error::عدد الروابط (${#SOURCES[@]}) لا يساوي عدد المفاتيح (${#KEYS[@]})"
             exit 1
           fi
-          echo "Secrets are configured (values hidden)."
+          if [ "${#SOURCES[@]}" -eq 0 ]; then
+            echo "::error::لم يتم إدخال أي رابط"
+            exit 1
+          fi
 
-      - name: Start streaming
-        env:
-          INPUT_SOURCE_TYPE: ${{ inputs.source_type }}
-          INPUT_SOURCE: ${{ inputs.source }}
-          INPUT_DURATION: ${{ inputs.duration_minutes }}
-          INPUT_RESOLUTION: ${{ inputs.resolution }}
-          INPUT_VIDEO_BITRATE: ${{ inputs.video_bitrate }}
-        run: |
-          python main.py stream \
-            --source-type "$INPUT_SOURCE_TYPE" \
-            --source "$INPUT_SOURCE" \
-            --duration "$INPUT_DURATION" \
-            --resolution "$INPUT_RESOLUTION" \
-            --video-bitrate "$INPUT_VIDEO_BITRATE"
+          NUM="${VIDEO_BITRATE%[kKmM]}"
+          UNIT="${VIDEO_BITRATE: -1}"
+          BUFSIZE="$((NUM*2))${UNIT}"
 
-      - name: Upload logs (secrets are redacted)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: stream-logs
-          path: logs/
-          retention-days: 3
-          if-no-files-found: ignore
+          declare -A STREAM_SOURCE
+          declare -A STREAM_KEY
+          declare -A RESTARTS
+          PIDS=()
+
+          cleanup() {
+            echo "🛑 إيقاف جميع البثوث..."
+            for pid in "${PIDS[@]}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+            wait 2>/dev/null || true
+            exit 0
+          }
+          trap cleanup SIGINT SIGTERM
+
+          launch_stream() {
+            local idx="$1" source="$2" key="$3"
+            ffmpeg \
+              -hide_banner -loglevel error \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_at_eof 1 -reconnect_delay_max 10 \
+              -thread_queue_size 4096 \
+              -i "$source" \
+              -vf "drawtext=text='${WATERMARK_TEXT}':fontcolor=white:fontsize=36:borderw=2:bordercolor=black:box=1:boxcolor=black@0.4:x=w-mod(t*100\,w+tw):y=h-th-25" \
+              -map 0:v:0 -map 0:a? \
+              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -profile:v main \
+              -r "$FPS" -g "$((FPS*2))" -keyint_min "$((FPS*2))" -sc_threshold 0 \
+              -b:v "$VIDEO_BITRATE" -maxrate "$VIDEO_BITRATE" -bufsize "$BUFSIZE" \
+              -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 \
+              -f flv \
+              "rtmps://live-api-s.facebook.com:443/rtmp/${key}" \
+              >> "logs/stream_${idx}.log" 2>&1 &
+            PIDS[$idx]=$!
+          }
+
+          for i in "${!SOURCES[@]}"; do
+            SRC=$(echo "${SOURCES[$i]}" | xargs)
+            KEY=$(echo "${KEYS[$i]}" | xargs)
+            echo "::add-mask::$KEY"
+            STREAM_SOURCE[$i]="$SRC"
+            STREAM_KEY[$i]="$KEY"
+            RESTARTS[$i]=0
+            echo "▶️ تشغيل البث رقم $((i+1))"
+            launch_stream "$i" "$SRC" "$KEY"
+          done
+
+          echo "✅ جميع البثوث انطلقت (${#SOURCES[@]})"
+
+          END_TIME=0
+          if [ "$DURATION_MINUTES" -gt 0 ]; then
+            END_TIME=$(( $(date +%s) + DURATION_MINUTES*60 ))
+          fi
+
+          while true; do
+            if [ "$END_TIME" -ne 0 ] && [ "$(date +%s)" -ge "$END_TIME" ]; then
+              echo "⏱️ انتهت المدة المحددة"
+              cleanup
+            fi
+
+            for i in "${!PIDS[@]}"; do
+              pid="${PIDS[$i]}"
+              if ! kill -0 "$pid" 2>/dev/null; then
+                if [ "${RESTARTS[$i]}" -ge "$MAX_RESTARTS" ]; then
+                  echo "❌ البث رقم $((i+1)) توقف نهائياً بعد $MAX_RESTARTS محاولة"
+                  continue
+                fi
+                RESTARTS[$i]=$((RESTARTS[$i]+1))
+                echo "⚠️ البث رقم $((i+1)) توقف، إعادة التشغيل (محاولة ${RESTARTS[$i]}/$MAX_RESTARTS) بعد ${RESTART_DELAY}ث"
+                sleep "$RESTART_DELAY"
+                launch_stream "$i" "${STREAM_SOURCE[$i]}" "${STREAM_KEY[$i]}"
+              fi
+            done
+
+            sleep 15
+          done
