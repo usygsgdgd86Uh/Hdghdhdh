@@ -1,0 +1,107 @@
+name: Facebook Live Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "نوع المصدر"
+        required: true
+        default: "file"
+        type: choice
+        options:
+          - file
+          - url
+      source:
+        description: "اسم ملف داخل media/ أو رابط فيديو مباشر"
+        required: true
+        default: "sample.mp4"
+        type: string
+      duration_minutes:
+        description: "مدة البث بالدقائق (الحد الأقصى 330)"
+        required: true
+        default: "60"
+        type: string
+      resolution:
+        description: "الدقة"
+        required: true
+        default: "1280x720"
+        type: string
+      video_bitrate:
+        description: "بت الفيديو"
+        required: true
+        default: "2500k"
+        type: string
+
+concurrency:
+  group: facebook-live-stream
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      FB_RTMP_URL: ${{ secrets.FB_RTMP_URL }}
+      FB_STREAM_KEY: ${{ secrets.FB_STREAM_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m pytest -q
+
+      - name: Validate inputs and secrets (values are never printed)
+        env:
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+        run: |
+          if [ -z "$FB_STREAM_KEY" ]; then
+            echo "::error::GitHub Secret FB_STREAM_KEY is missing"
+            exit 1
+          fi
+          if ! [[ "$INPUT_DURATION" =~ ^[0-9]+$ ]] || [ "$INPUT_DURATION" -gt 330 ] || [ "$INPUT_DURATION" -lt 1 ]; then
+            echo "::error::duration_minutes must be a number between 1 and 330"
+            exit 1
+          fi
+          echo "Secrets are configured (values hidden)."
+
+      - name: Start streaming
+        env:
+          INPUT_SOURCE_TYPE: ${{ inputs.source_type }}
+          INPUT_SOURCE: ${{ inputs.source }}
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_RESOLUTION: ${{ inputs.resolution }}
+          INPUT_VIDEO_BITRATE: ${{ inputs.video_bitrate }}
+        run: |
+          python main.py stream \
+            --source-type "$INPUT_SOURCE_TYPE" \
+            --source "$INPUT_SOURCE" \
+            --duration "$INPUT_DURATION" \
+            --resolution "$INPUT_RESOLUTION" \
+            --video-bitrate "$INPUT_VIDEO_BITRATE"
+
+      - name: Upload logs (secrets are redacted)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-logs
+          path: logs/
+          retention-days: 3
+          if-no-files-found: ignore
