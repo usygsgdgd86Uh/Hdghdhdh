@@ -1,12 +1,12 @@
-name: Run Telegram Bot
+name: Telegram Key Extractor Bot
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
 
 concurrency:
-  group: telegram-bot
+  group: telegram-bot-runner
   cancel-in-progress: false
 
 jobs:
@@ -15,38 +15,28 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: "3.11"
 
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
         run: pip install pyTelegramBotAPI requests
 
-      - name: Restore data
-        uses: actions/cache@v4
-        with:
-          path: extract_data.json
-          key: extract-data-${{ github.run_id }}
-          restore-keys: |
-            extract-data-
-
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
-          GITHUB_REPO: usygsgdgd86Uh/Hdghdhdh
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
           WORKFLOW_FILE: bot.yml
+          GITHUB_BRANCH: ${{ github.ref_name }}
         run: python bot.py
-
-      - name: Save data
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: extract_data.json
-          key: extract-data-${{ github.run_id }}
+        
