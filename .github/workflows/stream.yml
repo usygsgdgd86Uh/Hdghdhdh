@@ -1,163 +1,52 @@
-name: 🚀 FB Multi Stream PRO MAX
+name: Run Telegram Bot
 
 on:
+  schedule:
+    - cron: '0 */6 * * *'
   workflow_dispatch:
-    inputs:
-      duration_minutes:
-        description: "مدة البث بالدقائق (0 = حتى الحد الأقصى)"
-        required: true
-        default: "0"
-        type: string
-      watermark_text:
-        description: "نص العلامة المائية"
-        required: true
-        default: "CHAFIK GHADDAR TV"
-        type: string
-      fps:
-        description: "عدد الإطارات في الثانية"
-        required: true
-        default: "30"
-        type: string
-      video_bitrate:
-        description: "بت الفيديو"
-        required: true
-        default: "2500k"
-        type: string
-      audio_bitrate:
-        description: "بت الصوت"
-        required: true
-        default: "128k"
-        type: string
 
 concurrency:
-  group: fb-multi-stream
+  group: telegram-bot
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
-  multi-broadcast:
+  run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
-    env:
-      SOURCE_LINKS: ${{ secrets.SOURCE_LINKS }}
-      FB_STREAM_KEYS: ${{ secrets.FB_STREAM_KEYS }}
-      WATERMARK_TEXT: ${{ inputs.watermark_text }}
-      FPS: ${{ inputs.fps }}
-      VIDEO_BITRATE: ${{ inputs.video_bitrate }}
-      AUDIO_BITRATE: ${{ inputs.audio_bitrate }}
-      DURATION_MINUTES: ${{ inputs.duration_minutes }}
-      MAX_RESTARTS: "20"
-      RESTART_DELAY: "5"
+    timeout-minutes: 355
+
     steps:
-      - name: ⚡ Install FFmpeg
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          ffmpeg -version | head -n 1
+      - uses: actions/checkout@v4
 
-      - name: 🔎 Validate secrets
-        run: |
-          if [ -z "${SOURCE_LINKS:-}" ] || [ -z "${FB_STREAM_KEYS:-}" ]; then
-            echo "::error::أضف SOURCE_LINKS و FB_STREAM_KEYS كأسرار Repository Secrets أولاً"
-            exit 1
-          fi
-          echo "✅ الأسرار موجودة (القيم مخفية)."
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-      - name: 🚀 Start Multi Streaming
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p logs
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-          IFS=',' read -ra SOURCES <<< "$SOURCE_LINKS"
-          IFS=',' read -ra KEYS    <<< "$FB_STREAM_KEYS"
+      - name: Install dependencies
+        run: pip install pyTelegramBotAPI requests
 
-          if [ "${#SOURCES[@]}" -ne "${#KEYS[@]}" ]; then
-            echo "::error::عدد الروابط (${#SOURCES[@]}) لا يساوي عدد المفاتيح (${#KEYS[@]})"
-            exit 1
-          fi
-          if [ "${#SOURCES[@]}" -eq 0 ]; then
-            echo "::error::لم يتم إدخال أي رابط"
-            exit 1
-          fi
+      - name: Restore data
+        uses: actions/cache@v4
+        with:
+          path: extract_data.json
+          key: extract-data-${{ github.run_id }}
+          restore-keys: |
+            extract-data-
 
-          NUM="${VIDEO_BITRATE%[kKmM]}"
-          UNIT="${VIDEO_BITRATE: -1}"
-          BUFSIZE="$((NUM*2))${UNIT}"
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: usygsgdgd86Uh/Hdghdhdh
+          WORKFLOW_FILE: bot.yml
+        run: python bot.py
 
-          declare -A STREAM_SOURCE
-          declare -A STREAM_KEY
-          declare -A RESTARTS
-          PIDS=()
-
-          cleanup() {
-            echo "🛑 إيقاف جميع البثوث..."
-            for pid in "${PIDS[@]}"; do
-              kill "$pid" 2>/dev/null || true
-            done
-            wait 2>/dev/null || true
-            exit 0
-          }
-          trap cleanup SIGINT SIGTERM
-
-          launch_stream() {
-            local idx="$1" source="$2" key="$3"
-            ffmpeg \
-              -hide_banner -loglevel error \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_at_eof 1 -reconnect_delay_max 10 \
-              -thread_queue_size 4096 \
-              -i "$source" \
-              -vf "drawtext=text='${WATERMARK_TEXT}':fontcolor=white:fontsize=36:borderw=2:bordercolor=black:box=1:boxcolor=black@0.4:x=w-mod(t*100\,w+tw):y=h-th-25" \
-              -map 0:v:0 -map 0:a? \
-              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -profile:v main \
-              -r "$FPS" -g "$((FPS*2))" -keyint_min "$((FPS*2))" -sc_threshold 0 \
-              -b:v "$VIDEO_BITRATE" -maxrate "$VIDEO_BITRATE" -bufsize "$BUFSIZE" \
-              -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 \
-              -f flv \
-              "rtmps://live-api-s.facebook.com:443/rtmp/${key}" \
-              >> "logs/stream_${idx}.log" 2>&1 &
-            PIDS[$idx]=$!
-          }
-
-          for i in "${!SOURCES[@]}"; do
-            SRC=$(echo "${SOURCES[$i]}" | xargs)
-            KEY=$(echo "${KEYS[$i]}" | xargs)
-            echo "::add-mask::$KEY"
-            STREAM_SOURCE[$i]="$SRC"
-            STREAM_KEY[$i]="$KEY"
-            RESTARTS[$i]=0
-            echo "▶️ تشغيل البث رقم $((i+1))"
-            launch_stream "$i" "$SRC" "$KEY"
-          done
-
-          echo "✅ جميع البثوث انطلقت (${#SOURCES[@]})"
-
-          END_TIME=0
-          if [ "$DURATION_MINUTES" -gt 0 ]; then
-            END_TIME=$(( $(date +%s) + DURATION_MINUTES*60 ))
-          fi
-
-          while true; do
-            if [ "$END_TIME" -ne 0 ] && [ "$(date +%s)" -ge "$END_TIME" ]; then
-              echo "⏱️ انتهت المدة المحددة"
-              cleanup
-            fi
-
-            for i in "${!PIDS[@]}"; do
-              pid="${PIDS[$i]}"
-              if ! kill -0 "$pid" 2>/dev/null; then
-                if [ "${RESTARTS[$i]}" -ge "$MAX_RESTARTS" ]; then
-                  echo "❌ البث رقم $((i+1)) توقف نهائياً بعد $MAX_RESTARTS محاولة"
-                  continue
-                fi
-                RESTARTS[$i]=$((RESTARTS[$i]+1))
-                echo "⚠️ البث رقم $((i+1)) توقف، إعادة التشغيل (محاولة ${RESTARTS[$i]}/$MAX_RESTARTS) بعد ${RESTART_DELAY}ث"
-                sleep "$RESTART_DELAY"
-                launch_stream "$i" "${STREAM_SOURCE[$i]}" "${STREAM_KEY[$i]}"
-              fi
-            done
-
-            sleep 15
-          done
+      - name: Save data
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: extract_data.json
+          key: extract-data-${{ github.run_id }}
