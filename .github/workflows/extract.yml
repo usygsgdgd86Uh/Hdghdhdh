@@ -39,9 +39,11 @@ jobs:
           import base64
           import json
           import os
+          import re
           import subprocess
           import threading
           import time
+          from urllib.parse import urljoin
           import requests
 
           BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -98,60 +100,35 @@ jobs:
                       return None
                   return url.split("/rtmp/")[-1] if "/rtmp/" in url else url
 
-              def get_best_map(src):
+              def resolve_best_hls(src):
+                  if "m3u8" not in src.lower():
+                      return src, "Original"
                   try:
-                      out = subprocess.check_output(
-                          ["ffprobe", "-v", "quiet", "-print_format", "json",
-                           "-show_programs", "-show_streams", src],
-                          timeout=15
-                      )
-                      info = json.loads(out.decode("utf-8", errors="ignore"))
-
-                      best_v = None
-                      best_a = None
+                      r = requests.get(src, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+                      if r.status_code != 200 or "#EXT-X-STREAM-INF" not in r.text:
+                          return src, "Original"
+                      lines = [line.strip() for line in r.text.splitlines() if line.strip()]
+                      best_url = src
+                      best_label = "Unknown"
                       best_score = (-1, -1, -1)
-
-                      programs = info.get("programs", [])
-                      if programs:
-                          for prog in programs:
-                              p_streams = prog.get("streams", [])
-                              v_list = [s for s in p_streams if s.get("codec_type") == "video"]
-                              a_list = [s for s in p_streams if s.get("codec_type") == "audio"]
-                              for v in v_list:
-                                  score = (
-                                      int(v.get("height") or 0),
-                                      int(v.get("width") or 0),
-                                      int(v.get("bit_rate") or 0)
-                                  )
-                                  if score > best_score:
-                                      best_score = score
-                                      best_v = v.get("index")
-                                      best_a = a_list[0].get("index") if a_list else None
-                      else:
-                          streams = info.get("streams", [])
-                          v_list = [s for s in streams if s.get("codec_type") == "video"]
-                          a_list = [s for s in streams if s.get("codec_type") == "audio"]
-                          for v in v_list:
-                              score = (
-                                  int(v.get("height") or 0),
-                                  int(v.get("width") or 0),
-                                  int(v.get("bit_rate") or 0)
-                              )
-                              if score > best_score:
-                                  best_score = score
-                                  best_v = v.get("index")
-                                  best_a = a_list[0].get("index") if a_list else None
-
-                      if best_v is not None:
-                          maps = ["-map", f"0:{best_v}"]
-                          if best_a is not None:
-                              maps += ["-map", f"0:{best_a}"]
-                          else:
-                              maps += ["-map", "0:a:0?"]
-                          return maps
+                      for i, line in enumerate(lines):
+                          if line.startswith("#EXT-X-STREAM-INF"):
+                              res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+                              bw_m = re.search(r"BANDWIDTH=(\d+)", line)
+                              w = int(res_m.group(1)) if res_m else 0
+                              h = int(res_m.group(2)) if res_m else 0
+                              bw = int(bw_m.group(1)) if bw_m else 0
+                              for j in range(i + 1, len(lines)):
+                                  if not lines[j].startswith("#"):
+                                      score = (h, w, bw)
+                                      if score > best_score:
+                                          best_score = score
+                                          best_url = urljoin(r.url, lines[j])
+                                          best_label = f"{w}x{h}" if h else f"{bw // 1000}kbps"
+                                      break
+                      return best_url, best_label
                   except Exception:
-                      pass
-                  return []
+                      return src, "Fallback"
 
               def launch_ffmpeg(src, stream_url):
                   input_args = []
@@ -162,9 +139,10 @@ jobs:
                       input_args = ["-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
                   elif u.startswith("http"):
                       input_args = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-                  map_args = get_best_map(src) if "m3u8" in u else []
-                  cmd = ["ffmpeg", "-re"] + input_args + ["-i", src] + map_args + ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-f", "flv", stream_url]
+                  cmd = ["ffmpeg", "-re"] + input_args + ["-i", src, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-f", "flv", stream_url]
                   return subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+              best_source, quality_label = resolve_best_hls(source)
 
               def worker(name):
                   try:
@@ -187,7 +165,7 @@ jobs:
                       stream_url = info.get("stream_url")
                       fresh_dash = fix_dash_url(info.get("dash_preview_url"))
 
-                      proc = launch_ffmpeg(source, stream_url)
+                      proc = launch_ffmpeg(best_source, stream_url)
                       try:
                           for attempt in range(3):
                               time.sleep(WARMUP_SECONDS if attempt == 0 else 5)
@@ -211,7 +189,7 @@ jobs:
                               proc.kill()
 
                       key = extract_key(stream_url)
-                      send_tg(f"🔑 *{name}*\n\n`{key}`\n\n👁️ DASH:\n`{fresh_dash}`")
+                      send_tg(f"🔑 *{name}*\n📺 الجودة: `{quality_label}`\n\n`{key}`\n\n👁️ DASH:\n`{fresh_dash}`")
                   except Exception as e:
                       send_tg(f"❌ خطأ في {name}:\n{e}", markdown=False)
 
