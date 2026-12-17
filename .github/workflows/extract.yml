@@ -1,144 +1,57 @@
-name: Extract Keys on GitHub
+              def get_best_map(src):
+                  try:
+                      out = subprocess.check_output(
+                          ["ffprobe", "-v", "quiet", "-print_format", "json",
+                           "-show_programs", "-show_streams", src],
+                          timeout=15
+                      )
+                      info = json.loads(out.decode("utf-8", errors="ignore"))
 
-on:
-  workflow_dispatch:
-    inputs:
-      chat_id:
-        description: "Telegram Chat ID"
-        required: true
-      page_name:
-        description: "Page Name"
-        required: true
-      count:
-        description: "Number of keys"
-        required: true
-        default: "1"
-      quality:
-        description: "Video quality (height)"
-        required: false
-        default: "1080"
+                      best_v = None
+                      best_a = None
+                      best_score = (-1, -1, -1)
 
-jobs:
-  extract:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+                      programs = info.get("programs", [])
+                      if programs:
+                          for prog in programs:
+                              p_streams = prog.get("streams", [])
+                              v_list = [s for s in p_streams if s.get("codec_type") == "video"]
+                              a_list = [s for s in p_streams if s.get("codec_type") == "audio"]
+                              for v in v_list:
+                                  score = (
+                                      int(v.get("height") or 0),
+                                      int(v.get("width") or 0),
+                                      int(v.get("bit_rate") or 0)
+                                  )
+                                  if score > best_score:
+                                      best_score = score
+                                      best_v = v.get("index")
+                                      best_a = a_list[0].get("index") if a_list else None
+                      else:
+                          streams = info.get("streams", [])
+                          v_list = [s for s in streams if s.get("codec_type") == "video"]
+                          a_list = [s for s in streams if s.get("codec_type") == "audio"]
+                          for v in v_list:
+                              score = (
+                                  int(v.get("height") or 0),
+                                  int(v.get("width") or 0),
+                                  int(v.get("bit_rate") or 0)
+                              )
+                              if score > best_score:
+                                  best_score = score
+                                  best_v = v.get("index")
+                                  best_a = a_list[0].get("index") if a_list else None
 
-    steps:
-      - name: Install FFmpeg and Requests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg python3-requests
-
-      - name: Run extraction
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPO: ${{ github.repository }}
-          GITHUB_BRANCH: ${{ github.ref_name }}
-          CHAT_ID: ${{ github.event.inputs.chat_id }}
-          PAGE_NAME: ${{ github.event.inputs.page_name }}
-          COUNT: ${{ github.event.inputs.count }}
-          VIDEO_QUALITY: ${{ github.event.inputs.quality || '1080' }}
-        run: |
-          python3 - << 'EOF'
-          import base64
-          import json
-          import os
-          import re
-          import subprocess
-          import threading
-          import time
-          from urllib.parse import urljoin
-          import requests
-
-          BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-          GH_TOKEN = os.environ.get("GH_TOKEN", "")
-          GITHUB_REPO = os.environ.get("GITHUB_REPO", "")
-          GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
-          CHAT_ID = os.environ.get("CHAT_ID", "")
-          PAGE_NAME = os.environ.get("PAGE_NAME", "")
-          COUNT = int(os.environ.get("COUNT", "1"))
-          TARGET_HEIGHT = int(os.environ.get("VIDEO_QUALITY", "1080") or "1080")
-          WARMUP_SECONDS = 15
-
-          def send_tg(text, markdown=True):
-              url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-              data = {"chat_id": CHAT_ID, "text": text}
-              if markdown:
-                  data["parse_mode"] = "Markdown"
-              r = requests.post(url, data=data, timeout=15)
-              if r.status_code != 200 and markdown:
-                  requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=15)
-
-          def pick_hls_variant(src, target):
-              """If src is an HLS master playlist, return (url, height) of the best variant <= target.
-              Otherwise return (src, None) unchanged."""
-              if not (src.lower().startswith("http") and "m3u8" in src.lower()):
-                  return src, None
-              try:
-                  txt = requests.get(src, timeout=15).text
-              except Exception:
-                  return src, None
-              if "#EXT-X-STREAM-INF" not in txt:
-                  return src, None
-
-              lines = txt.splitlines()
-              variants = []
-              for i, line in enumerate(lines):
-                  if line.startswith("#EXT-X-STREAM-INF"):
-                      m = re.search(r"RESOLUTION=\d+x(\d+)", line)
-                      height = int(m.group(1)) if m else 0
-                      for nxt in lines[i + 1:]:
-                          nxt = nxt.strip()
-                          if nxt and not nxt.startswith("#"):
-                              variants.append((height, urljoin(src, nxt)))
-                              break
-              if not variants:
-                  return src, None
-
-              under = [v for v in variants if v[0] <= target]
-              best = max(under, key=lambda v: v[0]) if under else min(variants, key=lambda v: v[0])
-              return best[1], best[0]
-
-          try:
-              if not BOT_TOKEN:
-                  raise RuntimeError("BOT_TOKEN secret is empty in GitHub!")
-
-              gh_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/extract_data.json"
-              gh_res = requests.get(
-                  gh_url,
-                  headers={
-                      "Authorization": f"Bearer {GH_TOKEN}",
-                      "Accept": "application/vnd.github+json"
-                  },
-                  params={"ref": GITHUB_BRANCH},
-                  timeout=15
-              )
-              if gh_res.status_code != 200:
-                  raise RuntimeError(f"فشل قراءة extract_data.json من GitHub ({gh_res.status_code}): {gh_res.text}")
-
-              raw_b64 = gh_res.json().get("content", "")
-              d = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
-
-              page = d["user_pages"][CHAT_ID][PAGE_NAME]
-              source_raw = d["user_source"][CHAT_ID]
-
-              # اختيار الجودة المطلوبة من المصدر
-              source, chosen_height = pick_hls_variant(source_raw, TARGET_HEIGHT)
-              quality_note = f"{chosen_height}p" if chosen_height else "حسب المصدر"
-
-              def fix_dash_url(url):
-                  if not url:
-                      return None
-                  if "scontent-" in url and ".fbcdn.net" in url:
-                      end = url.find(".fbcdn.net")
-                      return "https://video.xx.fbcdn.net" + url[end + len(".fbcdn.net"):]
-                  return url
-
-              def extract_key(url):
-                  if not url:
-                      return None
-                  return url.split("/rtmp/")[-1] if "/rtmp/" in url else url
+                      if best_v is not None:
+                          maps = ["-map", f"0:{best_v}"]
+                          if best_a is not None:
+                              maps += ["-map", f"0:{best_a}"]
+                          else:
+                              maps += ["-map", "0:a:0?"]
+                          return maps
+                  except Exception:
+                      pass
+                  return []
 
               def launch_ffmpeg(src, stream_url):
                   input_args = []
@@ -149,71 +62,6 @@ jobs:
                       input_args = ["-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
                   elif u.startswith("http"):
                       input_args = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-                  cmd = ["ffmpeg", "-re"] + input_args + ["-i", src, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-f", "flv", stream_url]
+                  map_args = get_best_map(src) if "m3u8" in u else []
+                  cmd = ["ffmpeg", "-re"] + input_args + ["-i", src] + map_args + ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-f", "flv", stream_url]
                   return subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-
-              def worker(name):
-                  try:
-                      r = requests.post(
-                          f"https://graph.facebook.com/v17.0/{page['page_id']}/live_videos",
-                          params={"access_token": page["token"], "status": "UNPUBLISHED", "title": "Key Extract", "description": "Key extraction"},
-                          timeout=20
-                      ).json()
-                      if "id" not in r:
-                          err = r.get("error", {}).get("message", str(r))
-                          send_tg(f"❌ فشل استخراج {name}:\n{err}", markdown=False)
-                          return
-
-                      live_id = r["id"]
-                      info = requests.get(
-                          f"https://graph.facebook.com/v17.0/{live_id}",
-                          params={"access_token": page["token"], "fields": "stream_url,dash_preview_url"},
-                          timeout=20
-                      ).json()
-                      stream_url = info.get("stream_url")
-                      fresh_dash = fix_dash_url(info.get("dash_preview_url"))
-
-                      proc = launch_ffmpeg(source, stream_url)
-                      try:
-                          for attempt in range(3):
-                              time.sleep(WARMUP_SECONDS if attempt == 0 else 5)
-                              try:
-                                  i2 = requests.get(
-                                      f"https://graph.facebook.com/v17.0/{live_id}",
-                                      params={"access_token": page["token"], "fields": "dash_preview_url"},
-                                      timeout=15
-                                  ).json()
-                                  d_url = fix_dash_url(i2.get("dash_preview_url"))
-                                  if d_url:
-                                      fresh_dash = d_url
-                                      break
-                              except Exception:
-                                  pass
-                      finally:
-                          proc.terminate()
-                          try:
-                              proc.wait(timeout=5)
-                          except subprocess.TimeoutExpired:
-                              proc.kill()
-
-                      key = extract_key(stream_url)
-                      send_tg(f"🔑 *{name}* ({quality_note})\n\n`{key}`\n\n👁️ DASH:\n`{fresh_dash}`")
-                  except Exception as e:
-                      send_tg(f"❌ خطأ في {name}:\n{e}", markdown=False)
-
-              ts = int(time.time())
-              threads = []
-              for i in range(1, COUNT + 1):
-                  t = threading.Thread(target=worker, args=(f"بث{i}_{ts}",))
-                  t.start()
-                  threads.append(t)
-                  time.sleep(1)
-
-              for t in threads:
-                  t.join()
-
-          except Exception as e:
-              print(f"FATAL ERROR: {e}")
-              send_tg(f"❌ خطأ في GitHub Actions:\n{e}", markdown=False)
-              raise
-          EOF
