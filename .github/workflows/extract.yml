@@ -43,7 +43,7 @@ jobs:
           import subprocess
           import threading
           import time
-          from urllib.parse import urljoin
+          from urllib.parse import urljoin, urlparse
           import requests
 
           BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -53,16 +53,181 @@ jobs:
           CHAT_ID = os.environ.get("CHAT_ID", "")
           PAGE_NAME = os.environ.get("PAGE_NAME", "")
           COUNT = int(os.environ.get("COUNT", "1"))
-          WARMUP_SECONDS = 15
+
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
           def send_tg(text, markdown=True):
               url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
               data = {"chat_id": CHAT_ID, "text": text}
               if markdown:
                   data["parse_mode"] = "Markdown"
-              r = requests.post(url, data=data, timeout=15)
-              if r.status_code != 200 and markdown:
-                  requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=15)
+              try:
+                  r = requests.post(url, data=data, timeout=15)
+                  if r.status_code != 200 and markdown:
+                      requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=15)
+              except Exception:
+                  pass
+
+          def build_headers(url):
+              p = urlparse(url)
+              origin = f"{p.scheme}://{p.netloc}"
+              return {
+                  "User-Agent": UA,
+                  "Referer": origin + "/",
+                  "Origin": origin,
+                  "Accept": "*/*"
+              }
+
+          def fix_dash_url(url):
+              if not url:
+                  return None
+              if "scontent-" in url and ".fbcdn.net" in url:
+                  end = url.find(".fbcdn.net")
+                  return "https://video.xx.fbcdn.net" + url[end + len(".fbcdn.net"):]
+              return url
+
+          def extract_key(url):
+              if not url:
+                  return None
+              return url.split("/rtmp/")[-1] if "/rtmp/" in url else url
+
+          def resolve_best_source(src):
+              """
+              يحل HLS Master (حتى المتداخل) ويختار أعلى جودة (1080p)
+              ويرجع (video_url, audio_url_or_None, label, is_hls_media)
+              """
+              current = src
+              audio_url = None
+              last_label = "Original"
+
+              for _ in range(4):
+                  try:
+                      r = requests.get(current, headers=build_headers(current), timeout=20)
+                      if r.status_code != 200:
+                          break
+                      text = r.text
+                  except Exception:
+                      break
+
+                  # HLS Master Playlist?
+                  if "#EXT-X-STREAM-INF" in text:
+                      lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                      # Audio groups
+                      audio_groups = {}
+                      for ln in lines:
+                          if ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln:
+                              gid = re.search(r'GROUP-ID="([^"]+)"', ln)
+                              uri = re.search(r'URI="([^"]+)"', ln)
+                              if gid and uri:
+                                  audio_groups[gid.group(1)] = urljoin(current, uri.group(1))
+
+                      best_url = None
+                      best_audio = None
+                      best_score = (-1, -1, -1)
+                      best_label = "Unknown"
+
+                      for i, ln in enumerate(lines):
+                          if ln.startswith("#EXT-X-STREAM-INF"):
+                              res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", ln, re.I)
+                              bw_m = re.search(r"BANDWIDTH=(\d+)", ln, re.I)
+                              avg_m = re.search(r"AVERAGE-BANDWIDTH=(\d+)", ln, re.I)
+                              aud_m = re.search(r'AUDIO="([^"]+)"', ln)
+
+                              w = int(res_m.group(1)) if res_m else 0
+                              h = int(res_m.group(2)) if res_m else 0
+                              bw = int(avg_m.group(1)) if avg_m else (int(bw_m.group(1)) if bw_m else 0)
+                              score = (h, w, bw)
+
+                              for j in range(i + 1, len(lines)):
+                                  if not lines[j].startswith("#"):
+                                      cand_url = urljoin(current, lines[j])
+                                      if score > best_score:
+                                          best_score = score
+                                          best_url = cand_url
+                                          best_label = f"{w}x{h}" if h else f"{bw // 1000}kbps"
+                                          gid = aud_m.group(1) if aud_m else None
+                                          best_audio = audio_groups.get(gid) if gid else None
+                                      break
+
+                      if not best_url:
+                          break
+                      current = best_url
+                      last_label = best_label
+                      if best_audio:
+                          audio_url = best_audio
+                      continue
+
+                  # DASH MPD? (نحاولو نلقاو أعلى Representation، وإلا نرجعو الرابط الأصلي)
+                  if "<MPD" in text or src.lower().split("?")[0].endswith(".mpd"):
+                      # FFmpeg DASH كيتعامل معاه، ولكن إلا كان فيديو/صوت منفصلين نرجعو الأصل
+                      return src, None, "DASH-Original", False
+
+                  # HLS Media Playlist (جودة وحدة)
+                  if "#EXTM3U" in text:
+                      return current, audio_url, last_label, True
+
+                  break
+
+              return current, audio_url, last_label, True
+
+          def build_ffmpeg_cmd(video_url, audio_url, label, stream_url):
+              headers = build_headers(video_url)
+              hdr_str = f"Referer: {headers['Referer']}\r\nOrigin: {headers['Origin']}\r\n"
+
+              # تحديد bitrate حسب الجودة
+              h = 0
+              m = re.search(r"(\d+)x(\d+)", label)
+              if m:
+                  h = int(m.group(2))
+              if h >= 1080 or "1080" in label:
+                  bitrate, maxrate, bufsize = "6000k", "8000k", "16000k"
+              elif h >= 720 or "720" in label:
+                  bitrate, maxrate, bufsize = "3500k", "4500k", "9000k"
+              else:
+                  bitrate, maxrate, bufsize = "2000k", "2500k", "5000k"
+
+              cmd = [
+                  "ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+                  "-user_agent", UA,
+                  "-headers", hdr_str,
+                  "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                  "-i", video_url
+              ]
+
+              if audio_url:
+                  cmd += [
+                      "-user_agent", UA,
+                      "-headers", hdr_str,
+                      "-reconnect", "1", "-reconnect_streamed", "1",
+                      "-i", audio_url,
+                      "-map", "0:v:0", "-map", "1:a:0?"
+                  ]
+              else:
+                  cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+
+              # تحويل لـ H.264 8-bit باش Facebook يقبل 1080p دائماً (حتى إلا كان HEVC/10-bit أو Bitrate عالي)
+              vf = "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+              cmd += [
+                  "-vf", vf,
+                  "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                  "-pix_fmt", "yuv420p",
+                  "-b:v", bitrate, "-maxrate", maxrate, "-bufsize", bufsize,
+                  "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                  "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                  "-f", "flv", "-flvflags", "no_duration_filesize",
+                  stream_url
+              ]
+              return cmd
+
+          def manifest_has_hd(dash_url):
+              if not dash_url:
+                  return False
+              try:
+                  r = requests.get(dash_url, headers={"User-Agent": UA}, timeout=10)
+                  t = r.text
+                  return ("1080" in t) or ("1920" in t) or ("720" in t) or ("1280" in t)
+              except Exception:
+                  return False
 
           try:
               if not BOT_TOKEN:
@@ -87,68 +252,18 @@ jobs:
               page = d["user_pages"][CHAT_ID][PAGE_NAME]
               source = d["user_source"][CHAT_ID]
 
-              def fix_dash_url(url):
-                  if not url:
-                      return None
-                  if "scontent-" in url and ".fbcdn.net" in url:
-                      end = url.find(".fbcdn.net")
-                      return "https://video.xx.fbcdn.net" + url[end + len(".fbcdn.net"):]
-                  return url
-
-              def extract_key(url):
-                  if not url:
-                      return None
-                  return url.split("/rtmp/")[-1] if "/rtmp/" in url else url
-
-              def resolve_best_hls(src):
-                  if "m3u8" not in src.lower():
-                      return src, "Original"
-                  try:
-                      r = requests.get(src, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-                      if r.status_code != 200 or "#EXT-X-STREAM-INF" not in r.text:
-                          return src, "Original"
-                      lines = [line.strip() for line in r.text.splitlines() if line.strip()]
-                      best_url = src
-                      best_label = "Unknown"
-                      best_score = (-1, -1, -1)
-                      for i, line in enumerate(lines):
-                          if line.startswith("#EXT-X-STREAM-INF"):
-                              res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
-                              bw_m = re.search(r"BANDWIDTH=(\d+)", line)
-                              w = int(res_m.group(1)) if res_m else 0
-                              h = int(res_m.group(2)) if res_m else 0
-                              bw = int(bw_m.group(1)) if bw_m else 0
-                              for j in range(i + 1, len(lines)):
-                                  if not lines[j].startswith("#"):
-                                      score = (h, w, bw)
-                                      if score > best_score:
-                                          best_score = score
-                                          best_url = urljoin(r.url, lines[j])
-                                          best_label = f"{w}x{h}" if h else f"{bw // 1000}kbps"
-                                      break
-                      return best_url, best_label
-                  except Exception:
-                      return src, "Fallback"
-
-              def launch_ffmpeg(src, stream_url):
-                  input_args = []
-                  u = src.lower()
-                  if u.startswith("rtsp://"):
-                      input_args = ["-rtsp_transport", "tcp"]
-                  elif u.startswith("http") and "m3u8" in u:
-                      input_args = ["-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-                  elif u.startswith("http"):
-                      input_args = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-                  cmd = ["ffmpeg", "-re"] + input_args + ["-i", src, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-f", "flv", stream_url]
-                  return subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-
-              best_source, quality_label = resolve_best_hls(source)
+              video_url, audio_url, quality_label, _ = resolve_best_source(source)
 
               def worker(name):
                   try:
                       r = requests.post(
                           f"https://graph.facebook.com/v17.0/{page['page_id']}/live_videos",
-                          params={"access_token": page["token"], "status": "UNPUBLISHED", "title": "Key Extract", "description": "Key extraction"},
+                          params={
+                              "access_token": page["token"],
+                              "status": "UNPUBLISHED",
+                              "title": "Key Extract",
+                              "description": "Key extraction"
+                          },
                           timeout=20
                       ).json()
                       if "id" not in r:
@@ -165,10 +280,13 @@ jobs:
                       stream_url = info.get("stream_url")
                       fresh_dash = fix_dash_url(info.get("dash_preview_url"))
 
-                      proc = launch_ffmpeg(best_source, stream_url)
+                      cmd = build_ffmpeg_cmd(video_url, audio_url, quality_label, stream_url)
+                      proc = subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
                       try:
-                          for attempt in range(3):
-                              time.sleep(WARMUP_SECONDS if attempt == 0 else 5)
+                          # انتظار 18 ثانية، ومن بعد تفحص DASH واش بان HD
+                          for attempt in range(4):
+                              time.sleep(18 if attempt == 0 else 5)
                               try:
                                   i2 = requests.get(
                                       f"https://graph.facebook.com/v17.0/{live_id}",
@@ -178,7 +296,8 @@ jobs:
                                   d_url = fix_dash_url(i2.get("dash_preview_url"))
                                   if d_url:
                                       fresh_dash = d_url
-                                      break
+                                      if manifest_has_hd(d_url):
+                                          break
                               except Exception:
                                   pass
                       finally:
@@ -189,7 +308,9 @@ jobs:
                               proc.kill()
 
                       key = extract_key(stream_url)
-                      send_tg(f"🔑 *{name}*\n📺 الجودة: `{quality_label}`\n\n`{key}`\n\n👁️ DASH:\n`{fresh_dash}`")
+                      send_tg(
+                          f"🔑 *{name}*\n📺 الجودة: `{quality_label}`\n\n`{key}`\n\n👁️ DASH:\n`{fresh_dash}`"
+                      )
                   except Exception as e:
                       send_tg(f"❌ خطأ في {name}:\n{e}", markdown=False)
 
