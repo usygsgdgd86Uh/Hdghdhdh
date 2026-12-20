@@ -20,7 +20,7 @@ permissions:
 jobs:
   extract:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - name: Install FFmpeg and Python Requests
@@ -95,6 +95,27 @@ jobs:
                   return None
               return url.split("/rtmp/")[-1] if "/rtmp/" in url else url
 
+          def safe_fetch_text(url, max_bytes=131072):
+              """جلب أول 128KB فقط بلا ما يعلق على البث المباشر"""
+              try:
+                  r = requests.get(url, headers=build_headers(url), timeout=(5, 8), stream=True, allow_redirects=True)
+                  if r.status_code != 200:
+                      r.close()
+                      return None, url
+                  chunks = []
+                  total = 0
+                  for chunk in r.iter_content(chunk_size=8192):
+                      if not chunk:
+                          break
+                      chunks.append(chunk)
+                      total += len(chunk)
+                      if total >= max_bytes:
+                          break
+                  r.close()
+                  return b"".join(chunks).decode("utf-8", errors="ignore"), r.url
+              except Exception:
+                  return None, url
+
           def parse_hls_master(text, base_url):
               lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
               audio_map = {}
@@ -105,12 +126,7 @@ jobs:
                       if gid and uri:
                           audio_map[gid.group(1)] = urljoin(base_url, uri.group(1))
 
-              best = None
-              best_score = (-1, -1, -1, -1)
-              best_label = "Unknown"
-              best_audio = None
-              best_codecs = ""
-
+              best, best_score, best_label, best_audio = None, (-1, -1, -1, -1), "Unknown", None
               for i, ln in enumerate(lines):
                   if ln.startswith("#EXT-X-STREAM-INF"):
                       res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", ln, re.I)
@@ -118,13 +134,12 @@ jobs:
                       bw_m = re.search(r"BANDWIDTH=(\d+)", ln, re.I)
                       fr_m = re.search(r"FRAME-RATE=([\d\.]+)", ln, re.I)
                       aud_m = re.search(r'AUDIO="([^"]+)"', ln, re.I)
-                      cod_m = re.search(r'CODECS="([^"]+)"', ln, re.I)
 
                       w = int(res_m.group(1)) if res_m else 0
                       h = int(res_m.group(2)) if res_m else 0
                       bw = int(avg_m.group(1)) if avg_m else (int(bw_m.group(1)) if bw_m else 0)
                       fr = int(float(fr_m.group(1)) * 100) if fr_m else 0
-                      score = (h, w, fr, bw)
+                      score = (max(w, h), h, fr, bw)
 
                       uri = None
                       for j in range(i + 1, len(lines)):
@@ -138,141 +153,125 @@ jobs:
                           gid = aud_m.group(1) if aud_m else None
                           best_audio = audio_map.get(gid) if gid else None
                           best_label = f"{w}x{h}" if (w and h) else f"{bw // 1000}kbps"
-                          best_codecs = cod_m.group(1) if cod_m else ""
-
-              return best, best_audio, best_label, best_codecs
+              return best, best_audio, best_label
 
           def parse_dash_mpd(text, base_url):
               try:
                   root = ET.fromstring(text.encode("utf-8"))
               except Exception:
-                  return None, None, "DASH", ""
+                  return None, None, 0, 0, "DASH"
 
-              best_v = None
-              best_v_score = (-1, -1, -1)
-              best_a = None
-              best_a_bw = -1
-
+              video_reps = []
+              audio_reps = []
               for aset in root.iter():
                   tag = aset.tag.split("}")[-1]
                   if tag == "AdaptationSet":
-                      aset_base = aset.find("{*}BaseURL")
-                      if aset_base is None:
-                          aset_base = aset.find("BaseURL")
                       for rep in list(aset):
-                          rtag = rep.tag.split("}")[-1]
-                          if rtag != "Representation":
+                          if rep.tag.split("}")[-1] != "Representation":
                               continue
                           mime = rep.attrib.get("mimeType", aset.attrib.get("mimeType", ""))
                           ctype = aset.attrib.get("contentType", "")
                           w = int(rep.attrib.get("width", 0) or 0)
                           h = int(rep.attrib.get("height", 0) or 0)
                           bw = int(rep.attrib.get("bandwidth", 0) or 0)
-                          rep_base = rep.find("{*}BaseURL")
-                          if rep_base is None:
-                              rep_base = rep.find("BaseURL")
-                          url = None
-                          if rep_base is not None and rep_base.text:
-                              url = urljoin(base_url, rep_base.text.strip())
-                          elif aset_base is not None and aset_base.text:
-                              url = urljoin(base_url, aset_base.text.strip())
-
                           is_video = ("video" in ctype.lower()) or mime.lower().startswith("video/") or (w > 0 or h > 0)
                           is_audio = ("audio" in ctype.lower()) or mime.lower().startswith("audio/")
+                          if is_video:
+                              video_reps.append((max(w, h), h, w, bw))
+                          elif is_audio:
+                              audio_reps.append(bw)
 
-                          if is_video and url:
-                              score = (h, w, bw)
-                              if score > best_v_score:
-                                  best_v_score = score
-                                  best_v = url
-                          elif is_audio and url:
-                              if bw > best_a_bw:
-                                  best_a_bw = bw
-                                  best_a = url
+              if not video_reps:
+                  return None, None, 0, 0, "DASH"
+              video_reps.sort(reverse=True)
+              best_v = video_reps[0]
+              best_a_idx = 0
+              if audio_reps:
+                  max_a_bw = max(audio_reps)
+                  best_a_idx = audio_reps.index(max_a_bw)
+              label = f"{best_v[2]}x{best_v[1]}" if best_v[1] > 0 else f"{best_v[3] // 1000}kbps"
+              return base_url, None, video_reps.index(best_v), best_a_idx, label
 
-              label = f"{best_v_score[1]}x{best_v_score[0]}" if best_v_score[0] > 0 else "DASH"
-              return best_v, best_a, label, ""
+          def resolve_source(src):
+              if src.lower().startswith(("rtsp://", "rtmp://")):
+                  return src, None, "Original", None, None
 
-          def resolve_best_source(src, session):
               current = src
               audio_url = None
               label = "Original"
-              codecs = ""
+              dash_v_idx = None
+              dash_a_idx = None
 
-              for _ in range(5):
-                  try:
-                      r = session.get(current, headers=build_headers(current), timeout=20, allow_redirects=True)
-                      if r.status_code != 200:
-                          break
-                      text = r.text
-                      final_url = r.url
-                  except Exception:
+              for _ in range(4):
+                  text, final_url = safe_fetch_text(current)
+                  if not text:
                       break
 
-                  if "<MPD" in text or urlparse(final_url).path.lower().endswith(".mpd"):
-                      v_url, a_url, d_label, d_codecs = parse_dash_mpd(text, final_url)
+                  if text.lstrip().startswith("<MPD") or "<MPD" in text[:500] or urlparse(final_url).path.lower().endswith(".mpd"):
+                      v_url, a_url, v_idx, a_idx, d_label = parse_dash_mpd(text, final_url)
                       if v_url:
-                          current = v_url
-                          audio_url = a_url
-                          label = d_label
-                          codecs = d_codecs
-                      return current, audio_url, label, codecs
+                          return v_url, a_url, d_label, v_idx, a_idx
+                      return final_url, None, "DASH", None, None
 
                   if "#EXT-X-STREAM-INF" in text:
-                      nxt, aud, lbl, cod = parse_hls_master(text, final_url)
+                      nxt, aud, lbl = parse_hls_master(text, final_url)
                       if not nxt:
                           break
                       current = nxt
                       if aud:
                           audio_url = aud
                       label = lbl
-                      codecs = cod
                       continue
 
                   if "#EXTM3U" in text:
-                      return current, audio_url, label, codecs
+                      return current, audio_url, label, None, None
 
-                  break
+                  # إذا ماشي playlist (بث مباشر HTTP عادي)
+                  return src, None, label, None, None
 
-              return current, audio_url, label, codecs
+              return current, audio_url, label, dash_v_idx, dash_a_idx
 
-          def build_ffmpeg_cmd(video_url, audio_url, label, stream_url):
+          def build_ffmpeg_cmd(video_url, audio_url, label, stream_url, dash_v_idx=None, dash_a_idx=None):
               hdr = build_headers(video_url)
               hdr_str = f"Referer: {hdr['Referer']}\r\nOrigin: {hdr['Origin']}\r\n"
 
-              h_val = 0
+              max_dim = 0
               m = re.search(r"(\d+)x(\d+)", label)
               if m:
-                  w_val, h_val = int(m.group(1)), int(m.group(2))
-              else:
-                  w_val = 0
+                  max_dim = max(int(m.group(1)), int(m.group(2)))
 
-              max_dim = max(w_val, h_val)
-              if max_dim >= 1080 or h_val >= 1080:
+              if max_dim >= 1080:
                   bitrate, maxrate, bufsize = "6500k", "8500k", "13000k"
-              elif max_dim >= 720 or h_val >= 720:
+              elif max_dim >= 720:
                   bitrate, maxrate, bufsize = "4000k", "5000k", "9000k"
               else:
-                  bitrate, maxrate, bufsize = "2500k", "3000k", "6000k"
+                  bitrate, maxrate, bufsize = "3000k", "4000k", "7000k"
 
-              cmd = [
-                  "ffmpeg", "-hide_banner", "-loglevel", "error",
-                  "-re", "-fflags", "+genpts",
-                  "-user_agent", UA,
-                  "-headers", hdr_str,
-                  "-reconnect", "1", "-reconnect_streamed", "1",
-                  "-reconnect_at_eof", "1", "-reconnect_delay_max", "5",
-                  "-i", video_url
-              ]
+              input_args = []
+              if video_url.lower().startswith("rtsp://"):
+                  input_args = ["-rtsp_transport", "tcp"]
+              else:
+                  input_args = [
+                      "-user_agent", UA, "-headers", hdr_str,
+                      "-reconnect", "1", "-reconnect_streamed", "1",
+                      "-reconnect_at_eof", "1", "-reconnect_delay_max", "5"
+                  ]
 
+              cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-re"] + input_args + ["-i", video_url]
+
+              # إذا DASH MPD فيه عدة تراكات، نختارو تراك الفيديو 1080p بالضبط
               if audio_url:
                   cmd += [
-                      "-user_agent", UA,
-                      "-headers", hdr_str,
+                      "-user_agent", UA, "-headers", hdr_str,
                       "-reconnect", "1", "-reconnect_streamed", "1",
                       "-i", audio_url,
                       "-map", "0:v:0", "-map", "1:a:0?"
                   ]
+              elif dash_v_idx is not None:
+                  map_args = ["-map", f"0:v:{dash_v_idx}"]
+                  if dash_a_idx is not None:
+                      map_args += ["-map", f"0:a:{dash_a_idx}?"]
+                  cmd += map_args
               else:
                   cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
 
@@ -289,7 +288,7 @@ jobs:
                   "-preset", "ultrafast",
                   "-tune", "zerolatency",
                   "-profile:v", "high",
-                  "-level", "4.1",
+                  "-level", "4.2",
                   "-pix_fmt", "yuv420p",
                   "-r", "30",
                   "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
@@ -304,7 +303,7 @@ jobs:
               if not dash_url:
                   return False
               try:
-                  r = requests.get(dash_url, headers={"User-Agent": UA}, timeout=10)
+                  r = requests.get(dash_url, headers={"User-Agent": UA}, timeout=8)
                   t = r.text
                   return any(x in t for x in ("1920", "1080", "avc1.6400", "avc1.64002"))
               except Exception:
@@ -312,7 +311,7 @@ jobs:
 
           try:
               if not BOT_TOKEN:
-                  raise RuntimeError("BOT_TOKEN secret is empty in GitHub!")
+                  raise RuntimeError("BOT_TOKEN secret غير موجود!")
 
               gh_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/extract_data.json"
               gh_res = requests.get(
@@ -329,13 +328,15 @@ jobs:
 
               raw_b64 = gh_res.json().get("content", "")
               d = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+
               page = d["user_pages"][CHAT_ID][PAGE_NAME]
               source = d["user_source"][CHAT_ID]
 
-              session = requests.Session()
-              video_url, audio_url, quality_label, codecs = resolve_best_source(source, session)
+              video_url, audio_url, quality_label, dash_v_idx, dash_a_idx = resolve_source(source)
 
-              def worker(name):
+              ts = int(time.time())
+              for i in range(1, COUNT + 1):
+                  name = f"بث{i}_{ts}"
                   try:
                       r = requests.post(
                           f"https://graph.facebook.com/v17.0/{page['page_id']}/live_videos",
@@ -350,7 +351,7 @@ jobs:
                       if "id" not in r:
                           err = r.get("error", {}).get("message", str(r))
                           send_tg(f"❌ فشل استخراج {name}:\n{err}", markdown=False)
-                          return
+                          continue
 
                       live_id = r["id"]
                       info = requests.get(
@@ -358,19 +359,17 @@ jobs:
                           params={"access_token": page["token"], "fields": "stream_url,dash_preview_url"},
                           timeout=20
                       ).json()
-
                       stream_url = info.get("stream_url")
                       fresh_dash = fix_dash_url(info.get("dash_preview_url"))
 
-                      cmd = build_ffmpeg_cmd(video_url, audio_url, quality_label, stream_url)
+                      cmd = build_ffmpeg_cmd(video_url, audio_url, quality_label, stream_url, dash_v_idx, dash_a_idx)
                       proc = subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
                       try:
-                          min_wait = 16
-                          max_wait = 48
                           waited = 0
+                          max_wait = 34
                           while waited < max_wait:
-                              step = min_wait if waited == 0 else 5
+                              step = 16 if waited == 0 else 4
                               time.sleep(step)
                               waited += step
                               try:
@@ -382,7 +381,7 @@ jobs:
                                   d_url = fix_dash_url(i2.get("dash_preview_url"))
                                   if d_url:
                                       fresh_dash = d_url
-                                      if waited >= min_wait and dash_is_hd(d_url):
+                                      if waited >= 16 and dash_is_hd(d_url):
                                           break
                               except Exception:
                                   pass
@@ -399,10 +398,6 @@ jobs:
                       )
                   except Exception as e:
                       send_tg(f"❌ خطأ في {name}:\n{e}", markdown=False)
-
-              ts = int(time.time())
-              for i in range(1, COUNT + 1):
-                  worker(f"بث{i}_{ts}")
                   time.sleep(1)
 
           except Exception as e:
